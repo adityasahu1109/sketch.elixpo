@@ -157,7 +157,6 @@ async function createNewDiagram() {
             '',
         ].join('\n');
 
-        const contents = Buffer.from(emptyScene, 'utf-8');
         let created = false;
         let retryWithNewName = false;
 
@@ -166,8 +165,8 @@ async function createNewDiagram() {
             edit.createFile(fileUri, {
                 overwrite: allowOverwrite,
                 ignoreIfExists: false,
-                contents,
             });
+            edit.insert(fileUri, new vscode.Position(0, 0), emptyScene);
 
             let applied = false;
             let applyErr = null;
@@ -223,6 +222,24 @@ async function createNewDiagram() {
         }
 
         if (retryWithNewName) continue;
+
+        try {
+            const document = await vscode.workspace.openTextDocument(fileUri);
+            if (document.isDirty) {
+                const saved = await document.save();
+                if (!saved) {
+                    await vscode.window.showErrorMessage(
+                        `Created "${fileName}", but could not save its initial contents to disk.`
+                    );
+                    return;
+                }
+            }
+        } catch (err) {
+            await vscode.window.showErrorMessage(
+                formatFileSystemError(err, `saving "${fileName}"`)
+            );
+            return;
+        }
 
         try {
             await vscode.commands.executeCommand('vscode.openWith', fileUri, 'lixsketch.editor');

@@ -50,6 +50,46 @@ function makeUri(fsPath) {
     };
 }
 
+class MockPosition {
+    constructor(line, character) {
+        this.line = line;
+        this.character = character;
+    }
+}
+
+function insertTextAtPosition(existingText, position, insertedText) {
+    const lines = existingText.split('\n');
+    const targetLine = Math.max(0, Math.min(position.line, lines.length - 1));
+    const lineText = lines[targetLine] ?? '';
+    const charIndex = Math.max(0, Math.min(position.character, lineText.length));
+    lines[targetLine] = lineText.slice(0, charIndex) + insertedText + lineText.slice(charIndex);
+    return lines.join('\n');
+}
+
+function assertCreateAndInsertEdit(edit, { expectedPath, expectedOverwrite, expectedDisplayName }) {
+    assert.equal(edit.operations.length, 2);
+
+    const [createOp, insertOp] = edit.operations;
+    assert.equal(createOp.kind, 'createFile');
+    assert.equal(createOp.uri.fsPath, expectedPath);
+    assert.deepEqual(Object.keys(createOp.options).sort(), ['ignoreIfExists', 'overwrite']);
+    assert.equal('contents' in createOp.options, false);
+    assert.equal(createOp.options.overwrite, expectedOverwrite);
+    assert.equal(createOp.options.ignoreIfExists, false);
+
+    assert.equal(insertOp.kind, 'insert');
+    assert.equal(insertOp.uri.fsPath, expectedPath);
+    assert.ok(insertOp.position instanceof MockPosition);
+    assert.equal(insertOp.position.line, 0);
+    assert.equal(insertOp.position.character, 0);
+    assert.equal(typeof insertOp.text, 'string');
+    assert.match(insertOp.text, /^lixsketch 1\n/);
+    if (expectedDisplayName !== undefined) {
+        assert.match(insertOp.text, new RegExp(`@name ${JSON.stringify(expectedDisplayName)}\\n`));
+    }
+    assert.match(insertOp.text, /@viewport 0 0 1920 1080\n$/);
+}
+
 function createHarness(options = {}) {
     const entries = new Map();
     for (const [entryPath, spec] of Object.entries(options.initialEntries || {})) {
@@ -63,6 +103,7 @@ function createHarness(options = {}) {
         }
     }
 
+    const documents = new Map();
     const events = [];
     const calls = {
         showInputBox: [],
@@ -72,8 +113,41 @@ function createHarness(options = {}) {
         stat: [],
         writeFile: [],
         applyEdit: [],
+        openTextDocument: [],
+        save: [],
         executeCommand: [],
     };
+
+    function wrapDocument(docState) {
+        return {
+            uri: docState.uri,
+            fileName: docState.uri.fsPath,
+            get isDirty() {
+                return docState.isDirty;
+            },
+            getText() {
+                return docState.text;
+            },
+            async save() {
+                calls.save.push(docState.uri);
+                events.push(`save:${docState.uri.fsPath}`);
+                if (options.onSave) {
+                    const customResult = await options.onSave(docState, entries);
+                    if (customResult !== undefined) return customResult;
+                }
+                const diskEntry = entries.get(docState.uri.fsPath);
+                if (!diskEntry || diskEntry.type === FileType.Directory) {
+                    return false;
+                }
+                entries.set(docState.uri.fsPath, {
+                    type: diskEntry.type,
+                    contents: Buffer.from(docState.text, 'utf-8'),
+                });
+                docState.isDirty = false;
+                return true;
+            },
+        };
+    }
 
     const inputQueue = [...(options.inputs ?? [])];
     const openDialogQueue = [...(options.openDialogs ?? [])];
@@ -87,14 +161,31 @@ function createHarness(options = {}) {
         }
 
         createFile(uri, fileOptions = {}) {
+            if (fileOptions && Object.prototype.hasOwnProperty.call(fileOptions, 'contents')) {
+                throw new Error('Unsupported WorkspaceEdit.createFile option: contents');
+            }
             this.operations.push({
                 kind: 'createFile',
                 uri,
                 options: {
                     overwrite: fileOptions.overwrite,
                     ignoreIfExists: fileOptions.ignoreIfExists,
-                    contents: fileOptions.contents,
                 },
+            });
+        }
+
+        insert(uri, position, text) {
+            if (!(position instanceof MockPosition)) {
+                throw new Error('WorkspaceEdit.insert requires a vscode.Position');
+            }
+            if (typeof text !== 'string') {
+                throw new Error('WorkspaceEdit.insert requires string text');
+            }
+            this.operations.push({
+                kind: 'insert',
+                uri,
+                position,
+                text,
             });
         }
     }
@@ -102,6 +193,7 @@ function createHarness(options = {}) {
     const mockVscode = {
         FileType,
         FileSystemError: MockFileSystemError,
+        Position: MockPosition,
         WorkspaceEdit: MockWorkspaceEdit,
         Uri: {
             file: makeUri,
@@ -189,26 +281,102 @@ function createHarness(options = {}) {
                 if (options.onApplyEdit) {
                     return options.onApplyEdit(edit, entries);
                 }
+
+                // Snapshot both disk entries and open document buffers so aborted edits leave state unchanged
+                const stagedEntries = new Map();
+                for (const [k, v] of entries.entries()) {
+                    stagedEntries.set(
+                        k,
+                        v.type === FileType.Directory
+                            ? { type: FileType.Directory }
+                            : { type: v.type, contents: Buffer.from(v.contents) }
+                    );
+                }
+                const stagedDocs = new Map();
+                for (const [k, doc] of documents.entries()) {
+                    stagedDocs.set(k, { uri: doc.uri, text: doc.text, isDirty: doc.isDirty });
+                }
+
                 for (const op of edit.operations) {
-                    if (op.kind !== 'createFile') continue;
-                    const existing = entries.get(op.uri.fsPath);
-                    if (existing) {
-                        if (existing.type === FileType.Directory) {
+                    if (op.kind === 'createFile') {
+                        const existing = stagedEntries.get(op.uri.fsPath);
+                        if (existing) {
+                            if (existing.type === FileType.Directory) {
+                                return false;
+                            }
+                            if (op.options.ignoreIfExists) {
+                                continue;
+                            }
+                            if (!op.options.overwrite) {
+                                return false;
+                            }
+                        }
+                        // Resource creation puts an empty 0-byte file on disk
+                        stagedEntries.set(op.uri.fsPath, {
+                            type: FileType.File,
+                            contents: Buffer.alloc(0),
+                        });
+                        stagedDocs.set(op.uri.fsPath, {
+                            uri: op.uri,
+                            text: '',
+                            isDirty: false,
+                        });
+                    } else if (op.kind === 'insert') {
+                        const diskTarget = stagedEntries.get(op.uri.fsPath);
+                        if (!diskTarget || diskTarget.type === FileType.Directory) {
                             return false;
                         }
-                        if (op.options.ignoreIfExists) {
-                            continue;
+                        let docState = stagedDocs.get(op.uri.fsPath);
+                        if (!docState) {
+                            docState = {
+                                uri: op.uri,
+                                text: diskTarget.contents.toString('utf-8'),
+                                isDirty: false,
+                            };
+                            stagedDocs.set(op.uri.fsPath, docState);
                         }
-                        if (!op.options.overwrite) {
-                            return false;
-                        }
+                        // TextEdit updates only the in-memory TextDocument buffer and marks it dirty
+                        docState.text = insertTextAtPosition(docState.text, op.position, op.text);
+                        docState.isDirty = true;
+                    } else {
+                        return false;
                     }
-                    const bytes = Buffer.isBuffer(op.options.contents)
-                        ? Buffer.from(op.options.contents)
-                        : Buffer.from(op.options.contents || '');
-                    entries.set(op.uri.fsPath, { type: FileType.File, contents: bytes });
+                }
+
+                entries.clear();
+                for (const [k, v] of stagedEntries.entries()) {
+                    entries.set(k, v);
+                }
+                documents.clear();
+                for (const [k, doc] of stagedDocs.entries()) {
+                    documents.set(k, doc);
                 }
                 return true;
+            },
+            async openTextDocument(uri) {
+                calls.openTextDocument.push(uri);
+                events.push(`openTextDocument:${uri.fsPath}`);
+                if (options.onOpenTextDocument) {
+                    const customDoc = await options.onOpenTextDocument(uri, documents, entries);
+                    if (customDoc !== undefined) return customDoc;
+                }
+                let docState = documents.get(uri.fsPath);
+                if (!docState) {
+                    const diskEntry = entries.get(uri.fsPath);
+                    if (!diskEntry) {
+                        throw MockFileSystemError.FileNotFound(uri);
+                    }
+                    if (diskEntry.type === FileType.Directory) {
+                        throw MockFileSystemError.FileIsADirectory(uri);
+                    }
+                    docState = {
+                        uri,
+                        text: diskEntry.contents.toString('utf-8'),
+                        isDirty: false,
+                    };
+                    documents.set(uri.fsPath, docState);
+                }
+                return wrapDocument(docState);
             },
         },
     };
@@ -238,7 +406,11 @@ function createHarness(options = {}) {
 
     return {
         extension: extensionModule,
+        MockWorkspaceEdit,
+        MockPosition,
+        mockVscode,
         entries,
+        documents,
         events,
         calls,
         async runNewDiagram() {
@@ -249,23 +421,34 @@ function createHarness(options = {}) {
     };
 }
 
-test('creates a new diagram exclusively when destination does not exist', async () => {
+test('creates a new diagram exclusively when destination does not exist and persists DSL to disk', async () => {
     const harness = createHarness({ inputs: ['architecture'] });
     await harness.runNewDiagram();
 
     const created = harness.entries.get('/workspace/architecture.lixsketch');
-    assert.ok(created, 'expected architecture.lixsketch to be created');
+    assert.ok(created, 'expected architecture.lixsketch to be persisted on disk');
     const text = created.contents.toString('utf-8');
     assert.match(text, /^lixsketch 1\n/);
     assert.match(text, /@name "architecture"\n/);
+    assert.match(text, /@created "[^"]+"\n/);
     assert.match(text, /@viewport 0 0 1920 1080\n$/);
 
     assert.equal(harness.calls.writeFile.length, 0);
     assert.equal(harness.calls.applyEdit.length, 1);
-    const op = harness.calls.applyEdit[0].operations[0];
-    assert.equal(op.kind, 'createFile');
-    assert.equal(op.options.overwrite, false);
-    assert.equal(op.options.ignoreIfExists, false);
+    assertCreateAndInsertEdit(harness.calls.applyEdit[0], {
+        expectedPath: '/workspace/architecture.lixsketch',
+        expectedOverwrite: false,
+        expectedDisplayName: 'architecture',
+    });
+    assert.equal(text, harness.calls.applyEdit[0].operations[1].text);
+    assert.equal(harness.calls.openTextDocument.length, 1);
+    assert.equal(harness.calls.save.length, 1);
+    assert.equal(harness.documents.get('/workspace/architecture.lixsketch').isDirty, false);
+
+    const applyIdx = harness.events.indexOf('applyEdit');
+    const saveIdx = harness.events.indexOf('save:/workspace/architecture.lixsketch');
+    const openIdx = harness.events.indexOf('executeCommand:vscode.openWith');
+    assert.ok(applyIdx !== -1 && applyIdx < saveIdx && saveIdx < openIdx);
 
     assert.equal(harness.calls.executeCommand.length, 1);
     assert.equal(harness.calls.executeCommand[0].id, 'vscode.openWith');
@@ -308,16 +491,23 @@ test('explicit Overwrite replaces existing file only after modal confirmation an
 
     assert.equal(harness.calls.showWarningMessage.length, 1);
     assert.equal(harness.calls.applyEdit.length, 1);
-    const op = harness.calls.applyEdit[0].operations[0];
-    assert.equal(op.options.overwrite, true);
+    assertCreateAndInsertEdit(harness.calls.applyEdit[0], {
+        expectedPath: '/workspace/untitled.lixsketch',
+        expectedOverwrite: true,
+        expectedDisplayName: 'untitled',
+    });
 
     const warnIdx = harness.events.indexOf('showWarningMessage');
     const editIdx = harness.events.indexOf('applyEdit');
+    const saveIdx = harness.events.indexOf('save:/workspace/untitled.lixsketch');
     const openIdx = harness.events.indexOf('executeCommand:vscode.openWith');
-    assert.ok(warnIdx !== -1 && warnIdx < editIdx && editIdx < openIdx);
+    assert.ok(warnIdx !== -1 && warnIdx < editIdx && editIdx < saveIdx && saveIdx < openIdx);
 
     const updated = harness.entries.get('/workspace/untitled.lixsketch').contents.toString('utf-8');
-    assert.match(updated, /^lixsketch 1\n@name "untitled"\n/);
+    assert.equal(updated, harness.calls.applyEdit[0].operations[1].text);
+    assert.equal(harness.calls.openTextDocument.length, 1);
+    assert.equal(harness.calls.save.length, 1);
+    assert.equal(harness.documents.get('/workspace/untitled.lixsketch').isDirty, false);
     assert.equal(harness.calls.executeCommand.length, 1);
 });
 
@@ -336,10 +526,13 @@ test('choosing another name preserves original file and creates and opens the ne
     assert.deepEqual(harness.entries.get('/workspace/untitled.lixsketch').contents, original);
     const created = harness.entries.get('/workspace/diagram-2.lixsketch');
     assert.ok(created);
-    assert.match(created.contents.toString('utf-8'), /@name "diagram-2"\n/);
-
     assert.equal(harness.calls.applyEdit.length, 1);
-    assert.equal(harness.calls.applyEdit[0].operations[0].options.overwrite, false);
+    assertCreateAndInsertEdit(harness.calls.applyEdit[0], {
+        expectedPath: '/workspace/diagram-2.lixsketch',
+        expectedOverwrite: false,
+        expectedDisplayName: 'diagram-2',
+    });
+    assert.equal(created.contents.toString('utf-8'), harness.calls.applyEdit[0].operations[1].text);
     assert.equal(harness.calls.executeCommand.length, 1);
     assert.equal(harness.calls.executeCommand[0].args[0].fsPath, '/workspace/diagram-2.lixsketch');
 });
@@ -404,11 +597,20 @@ test('concurrent creation race preserves concurrently written content and avoids
 
         await harness.runNewDiagram();
 
+        assert.equal(harness.calls.applyEdit.length, 1);
+        assertCreateAndInsertEdit(harness.calls.applyEdit[0], {
+            expectedPath: '/workspace/race.lixsketch',
+            expectedOverwrite: false,
+            expectedDisplayName: 'race',
+        });
         assert.deepEqual(
             harness.entries.get('/workspace/race.lixsketch').contents,
             concurrentBytes,
             `expected concurrent bytes to survive when applyEdit ${raceMode}`
         );
+        assert.equal(harness.documents.has('/workspace/race.lixsketch'), false);
+        assert.equal(harness.calls.openTextDocument.length, 0);
+        assert.equal(harness.calls.save.length, 0);
         assert.equal(harness.calls.showWarningMessage.length, 1);
         assert.equal(harness.calls.executeCommand.length, 0);
     }
@@ -567,4 +769,142 @@ test('handles editor opening failure gracefully after file creation without over
     assert.equal(harness.calls.showErrorMessage.length, 1);
     assert.match(harness.calls.showErrorMessage[0].message, /Created "open-fails\.lixsketch".*Custom editor unavailable/);
     assert.doesNotMatch(harness.calls.showErrorMessage[0].message, /Could not create/);
+});
+
+test('rejects unsupported createFile contents option and relies on insert for initial DSL', async () => {
+    const harness = createHarness({ inputs: ['from-insert'] });
+    const targetUri = makeUri('/workspace/empty-without-insert.lixsketch');
+
+    // Mock rejects unsupported `contents` option rather than silently accepting it
+    const badEdit = new harness.MockWorkspaceEdit();
+    assert.throws(
+        () =>
+            badEdit.createFile(targetUri, {
+                overwrite: false,
+                ignoreIfExists: false,
+                contents: Buffer.from('should-not-be-applied', 'utf-8'),
+            }),
+        /Unsupported WorkspaceEdit\.createFile option: contents/
+    );
+
+    // Without an insert operation, createFile alone produces an empty 0-byte file
+    const createOnlyEdit = new harness.MockWorkspaceEdit();
+    createOnlyEdit.createFile(targetUri, { overwrite: false, ignoreIfExists: false });
+    const applied = await harness.mockVscode.workspace.applyEdit(createOnlyEdit);
+    assert.equal(applied, true);
+    assert.equal(
+        harness.entries.get('/workspace/empty-without-insert.lixsketch').contents.length,
+        0
+    );
+
+    // Production command populates the new file exclusively through createFile + insert(0, 0)
+    await harness.runNewDiagram();
+    const edit = harness.calls.applyEdit.at(-1);
+    assertCreateAndInsertEdit(edit, {
+        expectedPath: '/workspace/from-insert.lixsketch',
+        expectedOverwrite: false,
+        expectedDisplayName: 'from-insert',
+    });
+    const createdText = harness.entries.get('/workspace/from-insert.lixsketch').contents.toString('utf-8');
+    assert.equal(createdText, edit.operations[1].text);
+    assert.equal(harness.documents.get('/workspace/from-insert.lixsketch').isDirty, false);
+});
+
+test('insert dirties document buffer without writing to disk until save() is called', async () => {
+    const harness = createHarness({ inputs: ['persisted-diagram'] });
+    const manualUri = makeUri('/workspace/manual-check.lixsketch');
+
+    // Applying createFile + insert alone leaves disk empty (0 bytes) and marks document dirty
+    const edit = new harness.MockWorkspaceEdit();
+    edit.createFile(manualUri, { overwrite: false, ignoreIfExists: false });
+    edit.insert(manualUri, new harness.MockPosition(0, 0), 'lixsketch 1\n@name "manual"\n');
+    const applied = await harness.mockVscode.workspace.applyEdit(edit);
+
+    assert.equal(applied, true);
+    assert.equal(harness.entries.get('/workspace/manual-check.lixsketch').contents.length, 0);
+    const openDoc = await harness.mockVscode.workspace.openTextDocument(manualUri);
+    assert.equal(openDoc.isDirty, true);
+    assert.equal(openDoc.getText(), 'lixsketch 1\n@name "manual"\n');
+    assert.equal(harness.entries.get('/workspace/manual-check.lixsketch').contents.length, 0);
+
+    // Explicit save flushes buffer to disk and clears dirty state
+    assert.equal(await openDoc.save(), true);
+    assert.equal(openDoc.isDirty, false);
+    assert.equal(
+        harness.entries.get('/workspace/manual-check.lixsketch').contents.toString('utf-8'),
+        'lixsketch 1\n@name "manual"\n'
+    );
+
+    // Production command performs that persistence before opening the custom editor
+    await harness.runNewDiagram();
+    const persisted = harness.entries.get('/workspace/persisted-diagram.lixsketch').contents.toString('utf-8');
+    assert.match(persisted, /^lixsketch 1\n@name "persisted-diagram"\n/);
+    assert.equal(harness.documents.get('/workspace/persisted-diagram.lixsketch').isDirty, false);
+    assert.equal(harness.calls.executeCommand.length, 1);
+});
+
+test('does not redundantly save when document is already clean', async () => {
+    const harness = createHarness({
+        inputs: ['already-clean'],
+        onOpenTextDocument: async (uri, documents, entries) => {
+            const docState = documents.get(uri.fsPath);
+            // Simulate VS Code auto-save flushing before openTextDocument returns
+            entries.set(uri.fsPath, {
+                type: FileType.File,
+                contents: Buffer.from(docState.text, 'utf-8'),
+            });
+            docState.isDirty = false;
+            return undefined;
+        },
+    });
+
+    await harness.runNewDiagram();
+
+    assert.equal(harness.calls.openTextDocument.length, 1);
+    assert.equal(harness.calls.save.length, 0);
+    assert.equal(harness.calls.executeCommand.length, 1);
+    assert.match(
+        harness.entries.get('/workspace/already-clean.lixsketch').contents.toString('utf-8'),
+        /^lixsketch 1\n@name "already-clean"\n/
+    );
+});
+
+test('handles save returning false, save rejection, and openTextDocument rejection without opening editor', async () => {
+    const saveFalseHarness = createHarness({
+        inputs: ['save-false'],
+        onSave: async () => false,
+    });
+    await saveFalseHarness.runNewDiagram();
+    assert.equal(saveFalseHarness.calls.save.length, 1);
+    assert.equal(saveFalseHarness.documents.get('/workspace/save-false.lixsketch').isDirty, true);
+    assert.equal(saveFalseHarness.entries.get('/workspace/save-false.lixsketch').contents.length, 0);
+    assert.equal(saveFalseHarness.calls.showErrorMessage.length, 1);
+    assert.match(saveFalseHarness.calls.showErrorMessage[0].message, /could not save/i);
+    assert.equal(saveFalseHarness.calls.executeCommand.length, 0);
+
+    const saveRejectHarness = createHarness({
+        inputs: ['save-reject'],
+        onSave: async (docState) => {
+            throw MockFileSystemError.NoPermissions(docState.uri);
+        },
+    });
+    await saveRejectHarness.runNewDiagram();
+    assert.equal(saveRejectHarness.calls.save.length, 1);
+    assert.equal(saveRejectHarness.documents.get('/workspace/save-reject.lixsketch').isDirty, true);
+    assert.equal(saveRejectHarness.entries.get('/workspace/save-reject.lixsketch').contents.length, 0);
+    assert.equal(saveRejectHarness.calls.showErrorMessage.length, 1);
+    assert.match(saveRejectHarness.calls.showErrorMessage[0].message, /Permission denied/i);
+    assert.equal(saveRejectHarness.calls.executeCommand.length, 0);
+
+    const openDocRejectHarness = createHarness({
+        inputs: ['opendoc-reject'],
+        onOpenTextDocument: async (uri) => {
+            throw MockFileSystemError.Unavailable(uri);
+        },
+    });
+    await openDocRejectHarness.runNewDiagram();
+    assert.equal(openDocRejectHarness.calls.save.length, 0);
+    assert.equal(openDocRejectHarness.calls.showErrorMessage.length, 1);
+    assert.match(openDocRejectHarness.calls.showErrorMessage[0].message, /unavailable/i);
+    assert.equal(openDocRejectHarness.calls.executeCommand.length, 0);
 });

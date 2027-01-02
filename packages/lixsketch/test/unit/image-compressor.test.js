@@ -1,14 +1,16 @@
 import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import {
   MAX_DIMENSION,
   MIN_QUALITY,
   canvasToBlob,
   clampQuality,
+  detectAlpha,
   fitDimensions,
+  hasAlphaInPixels,
   nextQuality,
 } from '../../src/utils/imageCompressor.js'
 
@@ -97,5 +99,126 @@ describe('single image compressor source of truth', () => {
   it('does not keep a duplicate imageCompressor module under src/', () => {
     const appSrcDir = fileURLToPath(new URL('../../../../src', import.meta.url))
     expect(findFilesNamed(appSrcDir, /^imageCompressor\./)).toEqual([])
+  })
+})
+
+function createOpaqueRgbaBuffer(width, height) {
+  const data = new Uint8ClampedArray(width * height * 4)
+  for (let i = 0; i < data.length; i += 4) {
+    data[i] = 120
+    data[i + 1] = 180
+    data[i + 2] = 200
+    data[i + 3] = 255
+  }
+  return data
+}
+
+function setPixelAlpha(data, width, x, y, alpha) {
+  data[(y * width + x) * 4 + 3] = alpha
+}
+
+function fillRectAlpha(data, width, startX, startY, rectW, rectH, alpha) {
+  for (let y = startY; y < startY + rectH; y++) {
+    for (let x = startX; x < startX + rectW; x++) {
+      setPixelAlpha(data, width, x, y, alpha)
+    }
+  }
+}
+
+describe('hasAlphaInPixels', () => {
+  it('returns false when every alpha byte is 255 (fully opaque)', () => {
+    const data = createOpaqueRgbaBuffer(16, 16)
+    expect(hasAlphaInPixels(data)).toBe(false)
+  })
+
+  it('returns true when a corner pixel has alpha 0', () => {
+    const data = createOpaqueRgbaBuffer(16, 16)
+    setPixelAlpha(data, 16, 0, 0, 0)
+    expect(hasAlphaInPixels(data)).toBe(true)
+  })
+
+  it('detects an 8x8 transparent interior square at (16, 16) while sampled coordinates stay opaque', () => {
+    const width = 64
+    const height = 64
+    const data = createOpaqueRgbaBuffer(width, height)
+    fillRectAlpha(data, width, 16, 16, 8, 8, 0)
+
+    const sampledCoords = [
+      [0, 0],
+      [width - 1, 0],
+      [0, height - 1],
+      [width - 1, height - 1],
+      [Math.floor(width / 2), Math.floor(height / 2)],
+    ]
+    for (const [x, y] of sampledCoords) {
+      expect(data[(y * width + x) * 4 + 3]).toBe(255)
+    }
+    for (let x = 0; x < width; x += 4) {
+      expect(data[x * 4 + 3]).toBe(255)
+    }
+
+    expect(hasAlphaInPixels(data)).toBe(true)
+  })
+
+  it('detects a transparent top-row pixel skipped by every-4th-pixel sampling at (1, 0)', () => {
+    const data = createOpaqueRgbaBuffer(32, 32)
+    setPixelAlpha(data, 32, 1, 0, 0)
+    expect(hasAlphaInPixels(data)).toBe(true)
+  })
+
+  it.each([254, 128, 1])('detects partially transparent interior pixel with alpha %i', (alpha) => {
+    const data = createOpaqueRgbaBuffer(64, 64)
+    setPixelAlpha(data, 64, 21, 37, alpha)
+    expect(hasAlphaInPixels(data)).toBe(true)
+  })
+
+  it('detects transparency across multiple transparent and partially transparent regions', () => {
+    const data = createOpaqueRgbaBuffer(64, 64)
+    fillRectAlpha(data, 64, 10, 10, 4, 4, 128)
+    fillRectAlpha(data, 64, 42, 42, 6, 6, 0)
+    expect(hasAlphaInPixels(data)).toBe(true)
+  })
+
+  it('scans up to the last pixel of a 1920x1920 buffer', () => {
+    const size = MAX_DIMENSION
+    const data = createOpaqueRgbaBuffer(size, size)
+    expect(hasAlphaInPixels(data)).toBe(false)
+
+    setPixelAlpha(data, size, size - 1, size - 1, 254)
+    expect(hasAlphaInPixels(data)).toBe(true)
+  })
+})
+
+describe('detectAlpha', () => {
+  it('requests the entire canvas in a single getImageData(0, 0, w, h) call', () => {
+    const data = createOpaqueRgbaBuffer(64, 64)
+    fillRectAlpha(data, 64, 16, 16, 8, 8, 0)
+    const getImageData = vi.fn(() => ({ data }))
+
+    const result = detectAlpha({ getImageData }, 64, 64)
+
+    expect(result).toBe(true)
+    expect(getImageData).toHaveBeenCalledTimes(1)
+    expect(getImageData).toHaveBeenCalledWith(0, 0, 64, 64)
+  })
+
+  it('returns false when full canvas readback contains only opaque pixels', () => {
+    const data = createOpaqueRgbaBuffer(32, 32)
+    const getImageData = vi.fn(() => ({ data }))
+
+    const result = detectAlpha({ getImageData }, 32, 32)
+
+    expect(result).toBe(false)
+    expect(getImageData).toHaveBeenCalledTimes(1)
+    expect(getImageData).toHaveBeenCalledWith(0, 0, 32, 32)
+  })
+
+  it('falls back conservatively to true (PNG) when pixel extraction throws', () => {
+    const getImageData = vi.fn(() => {
+      throw new Error('SecurityError: tainted canvas')
+    })
+
+    expect(() => detectAlpha({ getImageData }, 64, 64)).not.toThrow()
+    expect(detectAlpha({ getImageData }, 64, 64)).toBe(true)
   })
 })

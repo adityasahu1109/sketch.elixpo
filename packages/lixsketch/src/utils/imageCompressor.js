@@ -145,20 +145,34 @@ export async function compressImage(
   })
 }
 
-function detectAlpha(ctx, w, h) {
-  // Sample pixels to check for transparency (check corners and center)
-  const points = [
-    [0, 0], [w - 1, 0], [0, h - 1], [w - 1, h - 1],
-    [Math.floor(w / 2), Math.floor(h / 2)],
-  ]
-  for (const [x, y] of points) {
-    const pixel = ctx.getImageData(x, y, 1, 1).data
-    if (pixel[3] < 255) return true
-  }
-  // Also do a quick scan of edges
-  const topRow = ctx.getImageData(0, 0, w, 1).data
-  for (let i = 3; i < topRow.length; i += 16) { // sample every 4th pixel
-    if (topRow[i] < 255) return true
+/**
+ * Inspect an RGBA pixel buffer for any transparent or semi-transparent pixel.
+ * Stops early on the first alpha byte below 255.
+ * @param {Uint8ClampedArray | ArrayLike<number>} data
+ * @returns {boolean}
+ */
+export function hasAlphaInPixels(data) {
+  if (!data || typeof data.length !== 'number') return true
+  for (let i = 3; i < data.length; i += 4) {
+    if (data[i] < 255) return true
   }
   return false
+}
+
+/**
+ * Inspect the entire resized canvas alpha channel to decide whether PNG is needed.
+ * Falls back conservatively to true (PNG) if pixel extraction fails.
+ * @param {CanvasRenderingContext2D} ctx
+ * @param {number} w
+ * @param {number} h
+ * @returns {boolean}
+ */
+export function detectAlpha(ctx, w, h) {
+  if (!ctx || w <= 0 || h <= 0) return true
+  try {
+    const { data } = ctx.getImageData(0, 0, w, h)
+    return hasAlphaInPixels(data)
+  } catch {
+    return true
+  }
 }
